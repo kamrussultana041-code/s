@@ -5,57 +5,89 @@ import json
 import os
 import re
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from typing import Optional
 
 import discord
 from discord import app_commands
 from discord.ext import commands
-from keep_alive import get_uptime_text, start_keep_alive
+from keep_alive import get_uptime_text, set_bot_ready, start_keep_alive
 
 # ================= FORT REDFIELD BOT CONFIG =================
 LOG_CHANNEL_ID = 1576489105854963745
 TICKET_CATEGORY_ID = 1582785207705280654
 STAFF_ROLE_ID = 1580162455831580714
-VERIFIED_ROLE_NAME = "Verified"          # Role RoWifi assigns after verification
+VERIFIED_ROLE_NAME = "Verified"
 
 WARN_TIMEOUT_THRESHOLD = 3               # Auto 10-min timeout at 3 warnings
 WARN_KICK_THRESHOLD = 5                  # Auto kick at 5 warnings
 ALT_ACCOUNT_MIN_DAYS = 7                 # Flag accounts newer than 7 days on join
 
-BANNED_WORDS = {
-    # Add lowercase words you want auto-deleted, e.g.:
-    # "exampleword",
-}
+RAID_JOIN_LIMIT = 6                      # Alert staff if 6+ accounts join within 15s
+RAID_WINDOW_SECONDS = 15
 
-INVITE_REGEX = re.compile(r"(discord\.gg/|discord\.com/invite/|discordapp\.com/invite/)", re.IGNORECASE)
+# Default blocked words (permanent across Render restarts; edit here or via /automod-addword)
+DEFAULT_BANNED_WORDS = [
+    # Add lowercase words you always want blocked, e.g.:
+    # "badword1",
+]
+
+INVITE_REGEX = re.compile(
+    r"(discord\.gg/|discord\.com/invite/|discordapp\.com/invite/)",
+    re.IGNORECASE,
+)
+SCAM_REGEX = re.compile(
+    r"(free[\s\-_]*nitro|gift[\s\-_]*nitro|free[\s\-_]*robux|robux[\s\-_]*generator|"
+    r"dlscord\.|discorcl\.|steamcommunit[y|i]y\.|nitro[\-_]airdrop)",
+    re.IGNORECASE,
+)
+
 WARNINGS_FILE = "warnings.json"
+AUTOMOD_FILE = "automod_config.json"
 
 
-# ================= WARNINGS STORAGE =================
-def load_warnings() -> dict:
-    if os.path.exists(WARNINGS_FILE):
+# ================= STORAGE HELPERS =================
+def load_json(path: str, default: dict) -> dict:
+    if os.path.exists(path):
         try:
-            with open(WARNINGS_FILE, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
-            return {}
-    return {}
+            return default.copy()
+    return default.copy()
 
 
-def save_warnings(data: dict) -> None:
+def save_json(path: str, data: dict) -> None:
     try:
-        with open(WARNINGS_FILE, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
     except Exception as e:
-        print(f"[Warnings] Save failed: {e}")
+        print(f"[Storage] Could not save {path}: {e}")
 
 
-warnings_db = load_warnings()
-spam_tracker = defaultdict(list)
+DEFAULT_AUTOMOD_CONFIG = {
+    "anti_invite": True,
+    "anti_scam": True,
+    "anti_spam": True,
+    "anti_duplicate": True,
+    "anti_mass_mention": True,
+    "anti_caps": True,
+    "anti_raid": True,
+    "banned_words": list(DEFAULT_BANNED_WORDS),
+}
+
+warnings_db = load_json(WARNINGS_FILE, {})
+automod_cfg = load_json(AUTOMOD_FILE, DEFAULT_AUTOMOD_CONFIG)
+for k, v in DEFAULT_AUTOMOD_CONFIG.items():
+    automod_cfg.setdefault(k, v)
+
+spam_tracker: dict[int, list[float]] = defaultdict(list)
+dup_tracker: dict[int, deque] = defaultdict(lambda: deque(maxlen=5))
+join_tracker: dict[int, deque] = defaultdict(lambda: deque(maxlen=20))
+last_raid_alert: dict[int, float] = {}
 
 
-# ================= ID HELPERS =================
+# ================= ID & PERMISSION HELPERS =================
 def get_log_channel(guild: discord.Guild) -> Optional[discord.TextChannel]:
     ch = guild.get_channel(LOG_CHANNEL_ID)
     return ch if isinstance(ch, discord.TextChannel) else None
@@ -67,15 +99,15 @@ def is_staff(member: discord.Member) -> bool:
     return any(r.id == STAFF_ROLE_ID for r in member.roles)
 
 
-async def send_log(guild: discord.Guild, embed: discord.Embed, file: Optional[discord.File] = None):
+async def send_log(guild: discord.Guild, embed: discord.Embed, file: Optional[discord.File] = None, content: Optional[str] = None):
     ch = get_log_channel(guild)
     if not ch:
         return
     try:
         if file:
-            await ch.send(embed=embed, file=file)
+            await ch.send(content=content, embed=embed, file=file)
         else:
-            await ch.send(embed=embed)
+            await ch.send(content=content, embed=embed)
     except discord.Forbidden:
         print(f"[Log] Missing permission to send messages in channel ID {LOG_CHANNEL_ID}")
 
@@ -263,7 +295,7 @@ class FortRedfieldBot(commands.Bot):
 bot = FortRedfieldBot()
 
 
-# ================= CORE WARNING HELPER =================
+# ================= CORE WARNING & AUTOMOD HELPER =================
 async def add_warning_and_escalate(guild: discord.Guild, member: discord.Member, mod_label: str, reason: str) -> tuple[int, str]:
     gid = str(guild.id)
     uid = str(member.id)
@@ -273,7 +305,7 @@ async def add_warning_and_escalate(guild: discord.Guild, member: discord.Member,
         "moderator": mod_label,
         "time": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     })
-    save_warnings(warnings_db)
+    save_json(WARNINGS_FILE, warnings_db)
     count = len(warnings_db[gid][uid])
 
     escalation = ""
@@ -285,7 +317,7 @@ async def add_warning_and_escalate(guild: discord.Guild, member: discord.Member,
             await member.timeout(datetime.timedelta(minutes=10), reason=f"Auto-timeout: reached {count} warnings")
             escalation = f"⏳ Auto-timed out for **10 minutes** ({count} warnings)."
     except discord.Forbidden:
-        escalation = "⚠️ Could not apply auto-escalation (check bot role position)."
+        escalation = "⚠️ Could not apply auto-escalation (move bot role higher)."
 
     embed = discord.Embed(
         title="⚠️ Member Warned",
@@ -302,13 +334,49 @@ async def add_warning_and_escalate(guild: discord.Guild, member: discord.Member,
     return count, escalation
 
 
-# ================= EVENTS & AUTO-MOD =================
+async def safe_delete(message: discord.Message):
+    try:
+        await message.delete()
+    except (discord.Forbidden, discord.NotFound):
+        pass
+
+
+# ================= GATEWAY & AUTOMOD EVENTS =================
 @bot.event
 async def on_ready():
+    set_bot_ready(True)
     print(f"[Bot] Logged in as {bot.user} (ID: {bot.user.id})")
     await bot.change_presence(
-        activity=discord.Activity(type=discord.ActivityType.watching, name="Fort Redfield | /uptime")
+        activity=discord.Activity(type=discord.ActivityType.watching, name="Fort Redfield | AutoMod Active")
     )
+
+
+@bot.event
+async def on_resumed():
+    set_bot_ready(True)
+    print("[Bot] Gateway session resumed.")
+
+
+@bot.event
+async def on_disconnect():
+    set_bot_ready(False)
+    print("[Bot] Disconnected from Discord gateway; auto-reconnect active.")
+
+
+@bot.event
+async def on_automod_action(execution: discord.AutoModAction):
+    if not execution.guild:
+        return
+    embed = discord.Embed(
+        title="🛡️ Native Discord AutoMod Triggered",
+        color=discord.Color.dark_orange(),
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.add_field(name="User", value=f"<@{execution.user_id}> (`{execution.user_id}`)", inline=True)
+    embed.add_field(name="Matched", value=f"`{execution.matched_keyword or execution.matched_content or 'Rule triggered'}`", inline=True)
+    if execution.content:
+        embed.add_field(name="Message", value=execution.content[:500], inline=False)
+    await send_log(execution.guild, embed)
 
 
 @bot.event
@@ -317,61 +385,108 @@ async def on_message(message: discord.Message):
         return
 
     if not is_staff(message.author):
-        lower_content = message.content.lower()
-
-        # 1. Anti-Discord Invite Links
-        if INVITE_REGEX.search(message.content):
-            try:
-                await message.delete()
-            except discord.Forbidden:
-                pass
-            await message.channel.send(
-                f"🚫 {message.author.mention}, external Discord invites are not allowed here.", delete_after=5
-            )
-            await add_warning_and_escalate(message.guild, message.author, "Auto-Mod", "Posted unauthorized Discord invite link")
-            return
-
-        # 2. Blocked Words Filter
-        if any(re.search(rf"\b{re.escape(w)}\b", lower_content) for w in BANNED_WORDS if w):
-            try:
-                await message.delete()
-            except discord.Forbidden:
-                pass
-            await message.channel.send(
-                f"🚫 {message.author.mention}, please watch your language.", delete_after=5
-            )
-            await add_warning_and_escalate(message.guild, message.author, "Auto-Mod", "Used prohibited language")
-            return
-
-        # 3. Anti-Mass-Mention (5+ pings)
-        if len(message.mentions) >= 5:
-            try:
-                await message.delete()
-                await message.author.timeout(datetime.timedelta(minutes=5), reason="Auto-Mod: Mass mention spam")
-            except discord.Forbidden:
-                pass
-            await message.channel.send(
-                f"🔇 {message.author.mention} timed out for 5 minutes (mass mentions).", delete_after=6
-            )
-            await add_warning_and_escalate(message.guild, message.author, "Auto-Mod", "Mass mention spam")
-            return
-
-        # 4. Anti-Spam (6 messages within 5 seconds)
+        content = message.content or ""
+        lower_content = content.lower()
         now = time.time()
         uid = message.author.id
-        spam_tracker[uid] = [t for t in spam_tracker[uid] if now - t < 5.0]
-        spam_tracker[uid].append(now)
-        if len(spam_tracker[uid]) >= 6:
-            spam_tracker[uid].clear()
+
+        # 1. Anti-Scam / Phishing Links (Instant Delete + 15m Timeout)
+        if automod_cfg["anti_scam"] and SCAM_REGEX.search(content):
+            await safe_delete(message)
             try:
-                await message.author.timeout(datetime.timedelta(minutes=2), reason="Auto-Mod: Message spam")
+                await message.author.timeout(datetime.timedelta(minutes=15), reason="AutoMod: Suspected scam/phishing link")
             except discord.Forbidden:
                 pass
             await message.channel.send(
-                f"🔇 {message.author.mention} timed out for 2 minutes (spamming).", delete_after=6
+                f"🚨 {message.author.mention} was timed out for 15 minutes (blocked scam/phishing link).",
+                delete_after=6,
             )
-            await add_warning_and_escalate(message.guild, message.author, "Auto-Mod", "Rapid message spamming")
+            await add_warning_and_escalate(message.guild, message.author, "AutoMod", "Posted suspected scam/phishing link")
             return
+
+        # 2. Anti-Discord Invite Links
+        if automod_cfg["anti_invite"] and INVITE_REGEX.search(content):
+            await safe_delete(message)
+            await message.channel.send(
+                f"🚫 {message.author.mention}, external Discord invites are not allowed here.",
+                delete_after=5,
+            )
+            await add_warning_and_escalate(message.guild, message.author, "AutoMod", "Posted unauthorized Discord invite")
+            return
+
+        # 3. Blocked Words Filter
+        banned_words = automod_cfg.get("banned_words", [])
+        if banned_words and any(re.search(rf"\b{re.escape(w)}\b", lower_content) for w in banned_words if w):
+            await safe_delete(message)
+            await message.channel.send(
+                f"🚫 {message.author.mention}, please watch your language.",
+                delete_after=5,
+            )
+            await add_warning_and_escalate(message.guild, message.author, "AutoMod", "Used prohibited language")
+            return
+
+        # 4. Anti-Mass-Mention (5+ unique mentions)
+        if automod_cfg["anti_mass_mention"] and len(message.mentions) >= 5:
+            await safe_delete(message)
+            try:
+                await message.author.timeout(datetime.timedelta(minutes=5), reason="AutoMod: Mass mention spam")
+            except discord.Forbidden:
+                pass
+            await message.channel.send(
+                f"🔇 {message.author.mention} timed out for 5 minutes (mass mentions).",
+                delete_after=6,
+            )
+            await add_warning_and_escalate(message.guild, message.author, "AutoMod", "Mass mention spam")
+            return
+
+        # 5. Anti-Duplicate / Copy-Pasta Spam (3 identical messages in 10s)
+        if automod_cfg["anti_duplicate"] and len(content.strip()) >= 4:
+            norm = content.strip().lower()
+            recent_msgs = dup_tracker[uid]
+            recent_msgs.append((now, norm))
+            same_count = sum(1 for ts, txt in recent_msgs if now - ts <= 10.0 and txt == norm)
+            if same_count >= 3:
+                recent_msgs.clear()
+                await safe_delete(message)
+                try:
+                    await message.author.timeout(datetime.timedelta(minutes=2), reason="AutoMod: Duplicate message spam")
+                except discord.Forbidden:
+                    pass
+                await message.channel.send(
+                    f"🔇 {message.author.mention} timed out for 2 minutes (repeated duplicate messages).",
+                    delete_after=6,
+                )
+                await add_warning_and_escalate(message.guild, message.author, "AutoMod", "Repeated duplicate message spam")
+                return
+
+        # 6. Anti-Rapid-Spam (5 messages within 5 seconds)
+        if automod_cfg["anti_spam"]:
+            spam_tracker[uid] = [t for t in spam_tracker[uid] if now - t < 5.0]
+            spam_tracker[uid].append(now)
+            if len(spam_tracker[uid]) >= 5:
+                spam_tracker[uid].clear()
+                await safe_delete(message)
+                try:
+                    await message.author.timeout(datetime.timedelta(minutes=2), reason="AutoMod: Rapid message spam")
+                except discord.Forbidden:
+                    pass
+                await message.channel.send(
+                    f"🔇 {message.author.mention} timed out for 2 minutes (spamming).",
+                    delete_after=6,
+                )
+                await add_warning_and_escalate(message.guild, message.author, "AutoMod", "Rapid message spamming")
+                return
+
+        # 7. Anti-CAPS Abuse (15+ letters with 80%+ uppercase)
+        if automod_cfg["anti_caps"]:
+            letters = [c for c in content if c.isalpha()]
+            if len(letters) >= 15 and (sum(1 for c in letters if c.isupper()) / len(letters)) >= 0.80:
+                await safe_delete(message)
+                await message.channel.send(
+                    f"📢 {message.author.mention}, please avoid excessive ALL CAPS.",
+                    delete_after=5,
+                )
+                return
 
     await bot.process_commands(message)
 
@@ -380,11 +495,7 @@ async def on_message(message: discord.Message):
 async def on_message_delete(message: discord.Message):
     if not message.guild or message.author.bot:
         return
-    embed = discord.Embed(
-        title="🗑️ Message Deleted",
-        color=discord.Color.red(),
-        timestamp=discord.utils.utcnow(),
-    )
+    embed = discord.Embed(title="🗑️ Message Deleted", color=discord.Color.red(), timestamp=discord.utils.utcnow())
     embed.add_field(name="Author", value=f"{message.author.mention} (`{message.author.id}`)", inline=True)
     embed.add_field(name="Channel", value=message.channel.mention, inline=True)
     embed.add_field(name="Content", value=message.content[:1000] or "*[Empty / Attachment]*", inline=False)
@@ -395,11 +506,7 @@ async def on_message_delete(message: discord.Message):
 async def on_message_edit(before: discord.Message, after: discord.Message):
     if not before.guild or before.author.bot or before.content == after.content:
         return
-    embed = discord.Embed(
-        title="✏️ Message Edited",
-        color=discord.Color.blue(),
-        timestamp=discord.utils.utcnow(),
-    )
+    embed = discord.Embed(title="✏️ Message Edited", color=discord.Color.blue(), timestamp=discord.utils.utcnow())
     embed.add_field(name="Author", value=f"{before.author.mention}", inline=True)
     embed.add_field(name="Channel", value=before.channel.mention, inline=True)
     embed.add_field(name="Before", value=before.content[:500] or "*[Empty]*", inline=False)
@@ -419,12 +526,29 @@ async def on_member_join(member: discord.Member):
         timestamp=discord.utils.utcnow(),
     )
     if is_new_alt:
-        embed.add_field(
-            name="Security Notice",
-            value=f"Account created less than {ALT_ACCOUNT_MIN_DAYS} days ago!",
-            inline=False,
-        )
+        embed.add_field(name="Security Notice", value=f"Account created less than {ALT_ACCOUNT_MIN_DAYS} days ago!", inline=False)
     await send_log(member.guild, embed)
+
+    # Anti-Raid Join Surge Detection
+    if automod_cfg["anti_raid"]:
+        now = time.time()
+        gid = member.guild.id
+        joins = join_tracker[gid]
+        joins.append(now)
+        recent_joins = [t for t in joins if now - t <= RAID_WINDOW_SECONDS]
+        if len(recent_joins) >= RAID_JOIN_LIMIT and now - last_raid_alert.get(gid, 0) >= 60:
+            last_raid_alert[gid] = now
+            staff_role = member.guild.get_role(STAFF_ROLE_ID)
+            raid_embed = discord.Embed(
+                title="🚨 POSSIBLE RAID DETECTED",
+                description=(
+                    f"**{len(recent_joins)} accounts** joined within `{RAID_WINDOW_SECONDS} seconds`.\n"
+                    "Use `/lock` in public channels or raise server verification level if needed."
+                ),
+                color=discord.Color.dark_red(),
+                timestamp=discord.utils.utcnow(),
+            )
+            await send_log(member.guild, raid_embed, content=staff_role.mention if staff_role else None)
 
 
 @bot.event
@@ -447,6 +571,141 @@ async def on_member_ban(guild: discord.Guild, user: discord.User):
         timestamp=discord.utils.utcnow(),
     )
     await send_log(guild, embed)
+
+
+# ================= AUTOMOD SLASH COMMANDS =================
+@bot.tree.command(name="automod-status", description="Show active Fort Redfield AutoMod rules and filters")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def automod_status_slash(interaction: discord.Interaction):
+    def badge(val: bool) -> str:
+        return "🟢 ON" if val else "🔴 OFF"
+
+    embed = discord.Embed(title="🛡️ Fort Redfield AutoMod Status", color=discord.Color.gold(), timestamp=discord.utils.utcnow())
+    embed.add_field(name="Anti-Invite Links", value=badge(automod_cfg["anti_invite"]), inline=True)
+    embed.add_field(name="Anti-Scam Links", value=badge(automod_cfg["anti_scam"]), inline=True)
+    embed.add_field(name="Anti-Spam (5/5s)", value=badge(automod_cfg["anti_spam"]), inline=True)
+    embed.add_field(name="Anti-Duplicate", value=badge(automod_cfg["anti_duplicate"]), inline=True)
+    embed.add_field(name="Anti-Mass-Mention", value=badge(automod_cfg["anti_mass_mention"]), inline=True)
+    embed.add_field(name="Anti-CAPS", value=badge(automod_cfg["anti_caps"]), inline=True)
+    embed.add_field(name="Anti-Raid Alerts", value=badge(automod_cfg["anti_raid"]), inline=True)
+    embed.add_field(name="Blocked Words", value=str(len(automod_cfg.get("banned_words", []))), inline=True)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="automod-toggle", description="Turn an AutoMod rule ON or OFF")
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.choices(
+    rule=[
+        app_commands.Choice(name="Anti-Invite Links", value="anti_invite"),
+        app_commands.Choice(name="Anti-Scam/Phishing Links", value="anti_scam"),
+        app_commands.Choice(name="Anti-Rapid-Spam", value="anti_spam"),
+        app_commands.Choice(name="Anti-Duplicate Messages", value="anti_duplicate"),
+        app_commands.Choice(name="Anti-Mass-Mention", value="anti_mass_mention"),
+        app_commands.Choice(name="Anti-CAPS Abuse", value="anti_caps"),
+        app_commands.Choice(name="Anti-Raid Join Alerts", value="anti_raid"),
+    ]
+)
+async def automod_toggle_slash(interaction: discord.Interaction, rule: app_commands.Choice[str], enabled: bool):
+    automod_cfg[rule.value] = enabled
+    save_json(AUTOMOD_FILE, automod_cfg)
+    state = "🟢 ENABLED" if enabled else "🔴 DISABLED"
+    await interaction.response.send_message(f"🛡️ **{rule.name}** is now {state}.", ephemeral=True)
+
+
+@bot.tree.command(name="automod-addword", description="Add a word to the AutoMod blocked-words filter")
+@app_commands.checks.has_permissions(administrator=True)
+async def automod_addword_slash(interaction: discord.Interaction, word: str):
+    cleaned = word.strip().lower()
+    if not cleaned:
+        return await interaction.response.send_message("❌ Word cannot be empty.", ephemeral=True)
+    words = automod_cfg.setdefault("banned_words", [])
+    if cleaned not in words:
+        words.append(cleaned)
+        save_json(AUTOMOD_FILE, automod_cfg)
+    await interaction.response.send_message(f"✅ Added `{cleaned}` to AutoMod blocked words.", ephemeral=True)
+
+
+@bot.tree.command(name="automod-removeword", description="Remove a word from the AutoMod blocked-words filter")
+@app_commands.checks.has_permissions(administrator=True)
+async def automod_removeword_slash(interaction: discord.Interaction, word: str):
+    cleaned = word.strip().lower()
+    words = automod_cfg.setdefault("banned_words", [])
+    if cleaned in words:
+        words.remove(cleaned)
+        save_json(AUTOMOD_FILE, automod_cfg)
+        return await interaction.response.send_message(f"🧹 Removed `{cleaned}` from AutoMod blocked words.", ephemeral=True)
+    await interaction.response.send_message(f"ℹ️ `{cleaned}` is not in the blocked words list.", ephemeral=True)
+
+
+@bot.tree.command(name="setup-native-automod", description="Install Discord's built-in 24/7 AutoMod rules (works even if bot restarts)")
+@app_commands.checks.has_permissions(administrator=True)
+async def setup_native_automod_slash(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
+    staff_role = guild.get_role(STAFF_ROLE_ID)
+    exempt_roles = [staff_role] if staff_role else []
+    results = []
+
+    # 1. Native Profanity, Slurs & Sexual Content Block
+    try:
+        await guild.create_automod_rule(
+            name="Fort Redfield — Profanity & Slurs",
+            event_type=discord.AutoModRuleEventType.message_send,
+            trigger=discord.AutoModTrigger(
+                type=discord.AutoModRuleTriggerType.keyword_preset,
+                presets=discord.AutoModPresets(profanity=True, slurs=True, sexual_content=True),
+            ),
+            actions=[
+                discord.AutoModRuleAction(
+                    type=discord.AutoModRuleActionType.block_message,
+                    custom_message="Blocked by Fort Redfield AutoMod.",
+                ),
+                discord.AutoModRuleAction(
+                    type=discord.AutoModRuleActionType.send_alert_message,
+                    channel_id=LOG_CHANNEL_ID,
+                ),
+            ],
+            enabled=True,
+            exempt_roles=exempt_roles,
+        )
+        results.append("✅ Installed **Native Profanity & Slurs** rule")
+    except discord.HTTPException as e:
+        results.append(f"⚠️ Profanity rule skipped (likely already exists): `{e.text}`")
+
+    # 2. Native Mention Spam Block + 5m Timeout
+    try:
+        await guild.create_automod_rule(
+            name="Fort Redfield — Mention Spam",
+            event_type=discord.AutoModRuleEventType.message_send,
+            trigger=discord.AutoModTrigger(
+                type=discord.AutoModRuleTriggerType.mention_spam,
+                mention_limit=5,
+            ),
+            actions=[
+                discord.AutoModRuleAction(
+                    type=discord.AutoModRuleActionType.block_message,
+                    custom_message="Mass mentions are blocked in Fort Redfield.",
+                ),
+                discord.AutoModRuleAction(
+                    type=discord.AutoModRuleActionType.timeout,
+                    duration=datetime.timedelta(minutes=5),
+                ),
+                discord.AutoModRuleAction(
+                    type=discord.AutoModRuleActionType.send_alert_message,
+                    channel_id=LOG_CHANNEL_ID,
+                ),
+            ],
+            enabled=True,
+            exempt_roles=exempt_roles,
+        )
+        results.append("✅ Installed **Native Mention Spam** rule")
+    except discord.HTTPException as e:
+        results.append(f"⚠️ Mention Spam rule skipped (likely already exists): `{e.text}`")
+
+    await interaction.followup.send(
+        "**Native Discord AutoMod Setup:**\n" + "\n".join(results) + "\n*(These run directly on Discord's servers 24/7.)*",
+        ephemeral=True,
+    )
 
 
 # ================= MODERATION SLASH COMMANDS =================
@@ -480,7 +739,7 @@ async def warnings_slash(interaction: discord.Interaction, member: discord.Membe
 @app_commands.checks.has_permissions(administrator=True)
 async def clearwarnings_slash(interaction: discord.Interaction, member: discord.Member):
     warnings_db.get(str(interaction.guild.id), {}).pop(str(member.id), None)
-    save_warnings(warnings_db)
+    save_json(WARNINGS_FILE, warnings_db)
     await interaction.response.send_message(f"🧹 Cleared all warnings for {member.mention}.")
 
 
@@ -743,22 +1002,26 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         await interaction.response.send_message(msg, ephemeral=True)
 
 
-# ================= 24/7 RUNNER WITH KEEP-ALIVE =================
+# ================= RESILIENT 24/7 RUNNER =================
 async def main():
     token = os.environ.get("DISCORD_TOKEN")
     if not token:
         raise ValueError("Missing DISCORD_TOKEN environment variable!")
 
+    # Start keep-alive HTTP server first so Render detects an open port immediately
     web_runner = await start_keep_alive()
     try:
         async with bot:
             await bot.start(token, reconnect=True)
     except discord.HTTPException as e:
+        set_bot_ready(False)
         if e.status == 429:
-            print("[Bot] Rate limited (429). Sleeping 60s before exit...")
-            await asyncio.sleep(60)
+            # Wait 3 minutes before exiting so Render restarts cleanly instead of looping into a Cloudflare ban
+            print("[Bot] Discord 429 rate limit hit on shared IP. Cooling down 180s before restart...")
+            await asyncio.sleep(180)
         raise
     finally:
+        set_bot_ready(False)
         await web_runner.cleanup()
 
 
