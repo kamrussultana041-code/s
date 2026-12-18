@@ -6,30 +6,31 @@ import os
 import re
 import time
 from collections import defaultdict
+from typing import Optional
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 from keep_alive import get_uptime_text, start_keep_alive
 
-# ================= CONFIGURATION (EDIT THESE TO MATCH YOUR SERVER) =================
-LOG_CHANNEL_NAME = "mod-logs"            # Channel where logs & ticket transcripts go
-VERIFIED_ROLE_NAME = "Verified"          # Role RoWifi gives after verification
-STAFF_ROLE_NAME = "Staff"                # Role that can view/claim support tickets
-TICKET_CATEGORY_NAME = "Tickets"         # Category created/used for open tickets
+# ================= FORT REDFIELD BOT CONFIG =================
+LOG_CHANNEL_ID = 1576489105854963745
+TICKET_CATEGORY_ID = 1582785207705280654
+STAFF_ROLE_ID = 1580162455831580714
+VERIFIED_ROLE_NAME = "Verified"          # Role RoWifi assigns after verification
 
 WARN_TIMEOUT_THRESHOLD = 3               # Auto 10-min timeout at 3 warnings
 WARN_KICK_THRESHOLD = 5                  # Auto kick at 5 warnings
 ALT_ACCOUNT_MIN_DAYS = 7                 # Flag accounts newer than 7 days on join
 
 BANNED_WORDS = {
-    # Add lowercase words/slurs you want auto-deleted here:
-    "badword1",
-    "badword2",
+    # Add lowercase words you want auto-deleted, e.g.:
+    # "exampleword",
 }
 
 INVITE_REGEX = re.compile(r"(discord\.gg/|discord\.com/invite/|discordapp\.com/invite/)", re.IGNORECASE)
 WARNINGS_FILE = "warnings.json"
+
 
 # ================= WARNINGS STORAGE =================
 def load_warnings() -> dict:
@@ -54,22 +55,19 @@ warnings_db = load_warnings()
 spam_tracker = defaultdict(list)
 
 
-def get_log_channel(guild: discord.Guild) -> discord.TextChannel | None:
-    env_id = os.environ.get("LOG_CHANNEL_ID")
-    if env_id and env_id.isdigit():
-        ch = guild.get_channel(int(env_id))
-        if isinstance(ch, discord.TextChannel):
-            return ch
-    return discord.utils.get(guild.text_channels, name=LOG_CHANNEL_NAME)
+# ================= ID HELPERS =================
+def get_log_channel(guild: discord.Guild) -> Optional[discord.TextChannel]:
+    ch = guild.get_channel(LOG_CHANNEL_ID)
+    return ch if isinstance(ch, discord.TextChannel) else None
 
 
 def is_staff(member: discord.Member) -> bool:
     if member.guild_permissions.administrator or member.guild_permissions.manage_messages:
         return True
-    return any(r.name.lower() == STAFF_ROLE_NAME.lower() for r in member.roles)
+    return any(r.id == STAFF_ROLE_ID for r in member.roles)
 
 
-async def send_log(guild: discord.Guild, embed: discord.Embed, file: discord.File | None = None):
+async def send_log(guild: discord.Guild, embed: discord.Embed, file: Optional[discord.File] = None):
     ch = get_log_channel(guild)
     if not ch:
         return
@@ -79,11 +77,10 @@ async def send_log(guild: discord.Guild, embed: discord.Embed, file: discord.Fil
         else:
             await ch.send(embed=embed)
     except discord.Forbidden:
-        print(f"[Log] Missing permission to post in #{ch.name}")
+        print(f"[Log] Missing permission to send messages in channel ID {LOG_CHANNEL_ID}")
 
 
 # ================= PERSISTENT TICKET SYSTEM VIEWS =================
-# timeout=None + unique custom_ids allow buttons to survive Render restarts
 class TicketControlView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -108,7 +105,11 @@ class TicketControlView(discord.ui.View):
 
         await interaction.response.send_message("🔒 Generating transcript and closing ticket in 5 seconds...")
 
-        lines = [f"Fort Redfield Ticket Transcript — #{channel.name}", f"Closed by: {interaction.user} ({interaction.user.id})", "-" * 50]
+        lines = [
+            f"Fort Redfield Ticket Transcript — #{channel.name}",
+            f"Closed by: {interaction.user} ({interaction.user.id})",
+            "-" * 50,
+        ]
         async for msg in channel.history(limit=200, oldest_first=True):
             ts = msg.created_at.strftime("%Y-%m-%d %H:%M UTC")
             content = msg.content or "[Embed / Attachment]"
@@ -150,21 +151,19 @@ class TicketPanelView(discord.ui.View):
                 f"You already have an open ticket: {existing.mention}", ephemeral=True
             )
 
-        category = discord.utils.get(guild.categories, name=TICKET_CATEGORY_NAME)
-        if not category:
-            try:
-                category = await guild.create_category(TICKET_CATEGORY_NAME)
-            except discord.Forbidden:
-                category = None
+        raw_cat = guild.get_channel(TICKET_CATEGORY_ID)
+        category = raw_cat if isinstance(raw_cat, discord.CategoryChannel) else None
+        staff_role = guild.get_role(STAFF_ROLE_ID)
 
         overwrites = {
             guild.default_role: discord.PermissionOverwrite(view_channel=False),
             user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
             guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True),
         }
-        staff_role = discord.utils.get(guild.roles, name=STAFF_ROLE_NAME)
         if staff_role:
-            overwrites[staff_role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+            overwrites[staff_role] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            )
 
         channel = await guild.create_text_channel(ch_name, category=category, overwrites=overwrites)
         embed = discord.Embed(
@@ -255,7 +254,6 @@ class FortRedfieldBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
-        # Re-register persistent button views after any Render restart
         self.add_view(TicketPanelView())
         self.add_view(TicketControlView())
         synced = await self.tree.sync()
@@ -287,7 +285,7 @@ async def add_warning_and_escalate(guild: discord.Guild, member: discord.Member,
             await member.timeout(datetime.timedelta(minutes=10), reason=f"Auto-timeout: reached {count} warnings")
             escalation = f"⏳ Auto-timed out for **10 minutes** ({count} warnings)."
     except discord.Forbidden:
-        escalation = "⚠️ Could not apply auto-escalation (missing role hierarchy)."
+        escalation = "⚠️ Could not apply auto-escalation (check bot role position)."
 
     embed = discord.Embed(
         title="⚠️ Member Warned",
@@ -318,7 +316,6 @@ async def on_message(message: discord.Message):
     if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
         return
 
-    # Skip auto-mod for Staff/Admins
     if not is_staff(message.author):
         lower_content = message.content.lower()
 
@@ -422,7 +419,11 @@ async def on_member_join(member: discord.Member):
         timestamp=discord.utils.utcnow(),
     )
     if is_new_alt:
-        embed.add_field(name="Security Notice", value=f"Account created less than {ALT_ACCOUNT_MIN_DAYS} days ago!", inline=False)
+        embed.add_field(
+            name="Security Notice",
+            value=f"Account created less than {ALT_ACCOUNT_MIN_DAYS} days ago!",
+            inline=False,
+        )
     await send_log(member.guild, embed)
 
 
@@ -435,6 +436,17 @@ async def on_member_remove(member: discord.Member):
         timestamp=discord.utils.utcnow(),
     )
     await send_log(member.guild, embed)
+
+
+@bot.event
+async def on_member_ban(guild: discord.Guild, user: discord.User):
+    embed = discord.Embed(
+        title="🔨 Member Banned (Server Audit)",
+        description=f"**{user}** (`{user.id}`)",
+        color=discord.Color.dark_red(),
+        timestamp=discord.utils.utcnow(),
+    )
+    await send_log(guild, embed)
 
 
 # ================= MODERATION SLASH COMMANDS =================
@@ -456,7 +468,11 @@ async def warnings_slash(interaction: discord.Interaction, member: discord.Membe
     if not records:
         return await interaction.response.send_message(f"✅ {member.mention} has a clean record (0 warnings).", ephemeral=True)
     lines = [f"**{i}.** `{r['time']}` — {r['reason']} *(by {r['moderator']})*" for i, r in enumerate(records[-10:], 1)]
-    embed = discord.Embed(title=f"⚠️ Warnings for {member.display_name} ({len(records)})", description="\n".join(lines), color=discord.Color.orange())
+    embed = discord.Embed(
+        title=f"⚠️ Warnings for {member.display_name} ({len(records)})",
+        description="\n".join(lines),
+        color=discord.Color.orange(),
+    )
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
@@ -470,9 +486,19 @@ async def clearwarnings_slash(interaction: discord.Interaction, member: discord.
 
 @bot.tree.command(name="timeout", description="Timeout (mute) a member for a set number of minutes")
 @app_commands.checks.has_permissions(moderate_members=True)
-async def timeout_slash(interaction: discord.Interaction, member: discord.Member, minutes: app_commands.Range[int, 1, 10080], reason: str = "No reason provided"):
+async def timeout_slash(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    minutes: app_commands.Range[int, 1, 10080],
+    reason: str = "No reason provided",
+):
     await member.timeout(datetime.timedelta(minutes=minutes), reason=f"{interaction.user}: {reason}")
-    embed = discord.Embed(title="🔇 Member Timed Out", description=f"{member.mention} for **{minutes} min**\n**Reason:** {reason}", color=discord.Color.orange(), timestamp=discord.utils.utcnow())
+    embed = discord.Embed(
+        title="🔇 Member Timed Out",
+        description=f"{member.mention} for **{minutes} min**\n**Reason:** {reason}",
+        color=discord.Color.orange(),
+        timestamp=discord.utils.utcnow(),
+    )
     await send_log(interaction.guild, embed)
     await interaction.response.send_message(embed=embed)
 
@@ -488,7 +514,12 @@ async def untimeout_slash(interaction: discord.Interaction, member: discord.Memb
 @app_commands.checks.has_permissions(kick_members=True)
 async def kick_slash(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
     await member.kick(reason=f"{interaction.user}: {reason}")
-    embed = discord.Embed(title="👢 Member Kicked", description=f"**{member}** (`{member.id}`)\n**By:** {interaction.user.mention}\n**Reason:** {reason}", color=discord.Color.red(), timestamp=discord.utils.utcnow())
+    embed = discord.Embed(
+        title="👢 Member Kicked",
+        description=f"**{member}** (`{member.id}`)\n**By:** {interaction.user.mention}\n**Reason:** {reason}",
+        color=discord.Color.red(),
+        timestamp=discord.utils.utcnow(),
+    )
     await send_log(interaction.guild, embed)
     await interaction.response.send_message(embed=embed)
 
@@ -497,7 +528,12 @@ async def kick_slash(interaction: discord.Interaction, member: discord.Member, r
 @app_commands.checks.has_permissions(ban_members=True)
 async def ban_slash(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
     await member.ban(reason=f"{interaction.user}: {reason}")
-    embed = discord.Embed(title="🔨 Member Banned", description=f"**{member}** (`{member.id}`)\n**By:** {interaction.user.mention}\n**Reason:** {reason}", color=discord.Color.dark_red(), timestamp=discord.utils.utcnow())
+    embed = discord.Embed(
+        title="🔨 Member Banned",
+        description=f"**{member}** (`{member.id}`)\n**By:** {interaction.user.mention}\n**Reason:** {reason}",
+        color=discord.Color.dark_red(),
+        timestamp=discord.utils.utcnow(),
+    )
     await send_log(interaction.guild, embed)
     await interaction.response.send_message(embed=embed)
 
@@ -505,7 +541,9 @@ async def ban_slash(interaction: discord.Interaction, member: discord.Member, re
 @bot.tree.command(name="unban", description="Unban a user by their Discord User ID")
 @app_commands.checks.has_permissions(ban_members=True)
 async def unban_slash(interaction: discord.Interaction, user_id: str):
-    user = await bot.fetch_user(int(user_id))
+    if not user_id.strip().isdigit():
+        return await interaction.response.send_message("❌ Please enter a valid numeric Discord User ID.", ephemeral=True)
+    user = await bot.fetch_user(int(user_id.strip()))
     await interaction.guild.unban(user, reason=f"Unbanned by {interaction.user}")
     await interaction.response.send_message(f"✅ Unbanned **{user}** (`{user.id}`).")
 
@@ -546,7 +584,9 @@ async def slowmode_slash(interaction: discord.Interaction, seconds: app_commands
 async def unverified_check_slash(interaction: discord.Interaction):
     verified_role = discord.utils.get(interaction.guild.roles, name=VERIFIED_ROLE_NAME)
     if not verified_role:
-        return await interaction.response.send_message(f"❌ Role `{VERIFIED_ROLE_NAME}` not found. Update `VERIFIED_ROLE_NAME` in `main.py`.", ephemeral=True)
+        return await interaction.response.send_message(
+            f"❌ Role `{VERIFIED_ROLE_NAME}` not found. Update `VERIFIED_ROLE_NAME` in `main.py`.", ephemeral=True
+        )
 
     now = discord.utils.utcnow()
     unverified = [m for m in interaction.guild.members if not m.bot and verified_role not in m.roles]
@@ -567,7 +607,11 @@ async def unverified_check_slash(interaction: discord.Interaction):
 
 @bot.tree.command(name="prune-unverified", description="Kick unverified members who have stayed longer than X hours")
 @app_commands.checks.has_permissions(administrator=True)
-async def prune_unverified_slash(interaction: discord.Interaction, min_hours: app_commands.Range[int, 1, 720] = 48, dry_run: bool = True):
+async def prune_unverified_slash(
+    interaction: discord.Interaction,
+    min_hours: app_commands.Range[int, 1, 720] = 48,
+    dry_run: bool = True,
+):
     verified_role = discord.utils.get(interaction.guild.roles, name=VERIFIED_ROLE_NAME)
     if not verified_role:
         return await interaction.response.send_message(f"❌ Role `{VERIFIED_ROLE_NAME}` not found.", ephemeral=True)
@@ -664,7 +708,7 @@ async def serverinfo_slash(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="userinfo", description="Inspect a member's Discord age, join date, and roles")
-async def userinfo_slash(interaction: discord.Interaction, member: discord.Member | None = None):
+async def userinfo_slash(interaction: discord.Interaction, member: Optional[discord.Member] = None):
     m = member or interaction.user
     roles = [r.mention for r in m.roles if r != interaction.guild.default_role]
     embed = discord.Embed(title=f"🪪 Personnel File — {m.display_name}", color=m.color, timestamp=discord.utils.utcnow())
@@ -720,4 +764,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
